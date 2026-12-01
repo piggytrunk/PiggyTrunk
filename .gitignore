@@ -53,3 +53,7 @@ app.*.map.json
 *-Universal.apk
 *-universal.apk
 postman/
+play_store_assets/
+android/key.properties
+*.jks
+*.keystore
