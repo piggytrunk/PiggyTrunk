@@ -9,17 +9,35 @@ class GoogleAuthService {
   static const String webClientId = '1011881228900-5h8q2u45cv9p8vurqu70e032fb8hjon7.apps.googleusercontent.com';
   static const String androidClientId = '1011881228900-de0pk92lqv378o0t06kc6227arog3kh0.apps.googleusercontent.com';
 
+  /// Creates a platform-appropriate GoogleSignIn instance:
+  /// - Web uses `clientId` only (must NOT pass `serverClientId`).
+  /// - Android matches via Package Name + SHA-1 and uses `serverClientId` only (must NOT pass `clientId`).
+  static GoogleSignIn createGoogleSignIn() {
+    return GoogleSignIn(
+      clientId: kIsWeb ? webClientId : null,
+      serverClientId: kIsWeb ? null : webClientId,
+      scopes: const ['email', 'profile'],
+    );
+  }
+
+  static String _formatGoogleSignInError(Object error) {
+    final msg = error.toString();
+    if (msg.contains('ApiException: 10') || msg.contains('DEVELOPER_ERROR')) {
+      return 'Google Sign-In configuration error (ApiException 10). Please verify the Android package name and SHA-1 fingerprint in Google Cloud Console.';
+    }
+    if (msg.contains('ApiException: 7') || msg.contains('NETWORK_ERROR')) {
+      return 'Network error during Google Sign-In. Please check your internet connection.';
+    }
+    return 'Google Sign-In failed: $msg';
+  }
+
   /// Sign in with Google Auth natively or fallback smoothly
   Future<Map<String, dynamic>> signInWithGoogle({
     String? targetRole,
     bool isSignUpMode = false,
   }) async {
     try {
-      final GoogleSignIn googleSignIn = GoogleSignIn(
-        clientId: kIsWeb ? webClientId : androidClientId,
-        serverClientId: webClientId,
-        scopes: ['email', 'profile'],
-      );
+      final GoogleSignIn googleSignIn = createGoogleSignIn();
 
       // Force account chooser by signing out previous local google session
       try {
@@ -27,20 +45,35 @@ class GoogleAuthService {
       } catch (_) {}
 
       GoogleSignInAccount? googleUser;
-      String? googleErr;
+      Object? googleErr;
       try {
         googleUser = await googleSignIn.signIn();
       } catch (e) {
-        googleErr = e.toString();
+        googleErr = e;
         debugPrint('GoogleSignIn exception: $e');
       }
 
       if (googleUser == null) {
-        // Try Supabase OAuth fallback if native GoogleSignIn fails or is unconfigured
+        if (!kIsWeb) {
+          if (googleErr != null) {
+            return {
+              'success': false,
+              'canceled': false,
+              'message': _formatGoogleSignInError(googleErr),
+            };
+          }
+          return {
+            'success': false,
+            'canceled': true,
+            'message': 'Google Sign-In was canceled.',
+          };
+        }
+
+        // On Web only, try Supabase OAuth redirect fallback
         try {
           final bool oAuthStarted = await _supabase.auth.signInWithOAuth(
             OAuthProvider.google,
-            redirectTo: kIsWeb ? null : 'io.supabase.piggytrunk://login-callback',
+            redirectTo: '${Uri.base.origin}/',
           );
           if (oAuthStarted) {
             final user = _supabase.auth.currentUser;
@@ -63,9 +96,10 @@ class GoogleAuthService {
 
         return {
           'success': false,
+          'canceled': googleErr == null,
           'message': googleErr != null
-              ? 'Google Sign-In was canceled.'
-              : 'Unable to connect to Google Sign-In. Please check your internet connection or try signing in with email and password.',
+              ? _formatGoogleSignInError(googleErr)
+              : 'Google Sign-In was canceled.',
         };
       }
 
@@ -294,13 +328,15 @@ class GoogleAuthService {
           debugPrint('Admin notification insert notice: $notifErr');
         }
 
-        // Trigger Registration Email via Gmail SMTP
+        // Trigger Registration Email via backend API before caller signs out
         try {
-          EmailService().sendRegistrationEmail(
-            recipientEmail: email,
-            recipientName: nameToUse,
-            role: selectedRole,
-          );
+          await EmailService()
+              .sendRegistrationEmail(
+                recipientEmail: email,
+                recipientName: nameToUse,
+                role: selectedRole,
+              )
+              .timeout(const Duration(seconds: 6), onTimeout: () => false);
         } catch (emailErr) {
           debugPrint('Email send notice: $emailErr');
         }

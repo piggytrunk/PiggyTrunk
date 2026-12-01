@@ -22,8 +22,15 @@ class RaiserService {
     required String lifecycleStage,
     required String status,
   }) async {
-    final supabaseUrl =
-        dotenv.env['SUPABASE_URL']?.trim() ?? 'https://ywwwrshblzyqmxkbkxsp.supabase.co';
+    String supabaseUrl = 'https://ywwwrshblzyqmxkbkxsp.supabase.co';
+    try {
+      if (dotenv.isInitialized) {
+        final envUrl = dotenv.env['SUPABASE_URL']?.trim();
+        if (envUrl != null && envUrl.isNotEmpty) {
+          supabaseUrl = envUrl;
+        }
+      }
+    } catch (_) {}
 
     final session = _supabase.auth.currentSession;
     String? accessToken = session?.accessToken;

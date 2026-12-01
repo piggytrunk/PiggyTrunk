@@ -268,13 +268,15 @@ class _SignUpScreenState extends State<SignUpScreen> {
         debugPrint('Client fallback db sync notice: $dbErr');
       }
 
-      // 5. Send Registration Confirmation Email via Gmail SMTP
+      // 5. Send Registration Confirmation Email via backend API before signing out
       try {
-        EmailService().sendRegistrationEmail(
-          recipientEmail: email,
-          recipientName: fullName,
-          role: _selectedRole,
-        );
+        await EmailService()
+            .sendRegistrationEmail(
+              recipientEmail: email,
+              recipientName: fullName,
+              role: _selectedRole,
+            )
+            .timeout(const Duration(seconds: 6), onTimeout: () => false);
       } catch (_) {}
 
       // Sign out auth session

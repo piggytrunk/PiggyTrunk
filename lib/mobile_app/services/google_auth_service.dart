@@ -10,6 +10,31 @@ class GoogleAuthService {
   static const String webClientId = '1011881228900-5h8q2u45cv9p8vurqu70e032fb8hjon7.apps.googleusercontent.com';
   static const String androidClientId = '1011881228900-de0pk92lqv378o0t06kc6227arog3kh0.apps.googleusercontent.com';
 
+  /// Creates a platform-appropriate GoogleSignIn instance:
+  /// - Web uses `clientId` only (must NOT pass `serverClientId`).
+  /// - Android matches the OAuth client via Package Name + SHA-1 and uses `serverClientId` only (must NOT pass `clientId`).
+  static GoogleSignIn createGoogleSignIn() {
+    return GoogleSignIn(
+      clientId: kIsWeb ? webClientId : null,
+      serverClientId: kIsWeb ? null : webClientId,
+      scopes: const ['email', 'profile'],
+    );
+  }
+
+  static String _formatGoogleSignInError(Object error) {
+    final msg = error.toString();
+    if (msg.contains('ApiException: 10') || msg.contains('DEVELOPER_ERROR')) {
+      return 'Google Sign-In configuration error (ApiException 10). Please verify the Android package name and SHA-1 fingerprint in Google Cloud Console.';
+    }
+    if (msg.contains('ApiException: 7') || msg.contains('NETWORK_ERROR')) {
+      return 'Network error during Google Sign-In. Please check your internet connection.';
+    }
+    if (msg.contains('ApiException: 12500') || msg.contains('sign_in_failed')) {
+      return 'Google Sign-In failed ($msg). Please check your Google OAuth configuration.';
+    }
+    return 'Google Sign-In failed: $msg';
+  }
+
   /// Sign in with Google Auth natively or fallback smoothly
   Future<Map<String, dynamic>> signInWithGoogle({
     String? targetRole,
@@ -24,11 +49,7 @@ class GoogleAuthService {
       };
     }
     try {
-      final GoogleSignIn googleSignIn = GoogleSignIn(
-        clientId: kIsWeb ? webClientId : androidClientId,
-        serverClientId: webClientId,
-        scopes: ['email', 'profile'],
-      );
+      final GoogleSignIn googleSignIn = createGoogleSignIn();
 
       // Force account chooser by signing out previous local google session
       try {
@@ -36,16 +57,25 @@ class GoogleAuthService {
       } catch (_) {}
 
       GoogleSignInAccount? googleUser;
+      Object? signInError;
       try {
         googleUser = await googleSignIn.signIn();
       } catch (e) {
+        signInError = e;
         debugPrint('GoogleSignIn exception: $e');
       }
 
       if (googleUser == null) {
-        // On native mobile (Android/iOS), if the user dismissed or cancelled the account picker,
-        // DO NOT open an external browser with Supabase OAuth. Return cleanly.
+        // On native mobile (Android/iOS), surface real SDK errors instead of masking them as canceled,
+        // and do not open an external browser if the user genuinely canceled.
         if (!kIsWeb) {
+          if (signInError != null) {
+            return {
+              'success': false,
+              'canceled': false,
+              'message': _formatGoogleSignInError(signInError),
+            };
+          }
           return {
             'success': false,
             'canceled': true,
@@ -385,13 +415,15 @@ class GoogleAuthService {
           debugPrint('Admin notification insert/update notice: $notifErr');
         }
 
-        // Trigger Registration Email via Gmail SMTP
+        // Trigger Registration Email via backend API before caller signs out
         try {
-          EmailService().sendRegistrationEmail(
-            recipientEmail: email,
-            recipientName: nameToUse,
-            role: selectedRole,
-          );
+          await EmailService()
+              .sendRegistrationEmail(
+                recipientEmail: email,
+                recipientName: nameToUse,
+                role: selectedRole,
+              )
+              .timeout(const Duration(seconds: 6), onTimeout: () => false);
         } catch (emailErr) {
           debugPrint('Email send notice: $emailErr');
         }

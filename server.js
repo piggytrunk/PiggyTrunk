@@ -1,10 +1,8 @@
 const http = require('http');
-const https = require('https');
-const nodemailer = require('nodemailer');
 const fs = require('fs');
 const path = require('path');
 
-// Load .env if present
+// Load local .env for development bridge only (never bundled into Flutter builds)
 try {
   const envPath = path.resolve(__dirname, '.env');
   if (fs.existsSync(envPath)) {
@@ -13,7 +11,7 @@ try {
       const trimmed = line.trim();
       if (trimmed && !trimmed.startsWith('#')) {
         const [key, ...values] = trimmed.split('=');
-        if (key && values.length > 0) {
+        if (key && values.length > 0 && !process.env[key.trim()]) {
           process.env[key.trim()] = values.join('=').trim();
         }
       }
@@ -23,120 +21,67 @@ try {
   console.log('Error reading .env:', e.message);
 }
 
-const transporter = nodemailer.createTransport({
-  host: 'smtp.gmail.com',
-  port: 465,
-  secure: true,
-  auth: {
-    user: process.env.GMAIL_USER || 'piggytrunk@gmail.com',
-    pass: process.env.GMAIL_APP_PASSWORD || '',
-  },
-});
+const { isAllowedOrigin, dispatchTemplatedEmail } = require('./api/_email-core');
 
-function sendViaResend(to, subject, html) {
-  return new Promise((resolve, reject) => {
-    const resendApiKey = process.env.RESEND_API_KEY || '';
-    const fromEmail = process.env.RESEND_FROM_EMAIL || 'Piggy Trunk Support <support@piggytrunk.site>';
-
-    const postData = JSON.stringify({
-      from: fromEmail,
-      to: Array.isArray(to) ? to : [to],
-      subject: subject,
-      html: html,
-    });
-
-    const req = https.request({
-      hostname: 'api.resend.com',
-      path: '/emails',
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${resendApiKey}`,
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(postData),
-      },
-    }, res => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
-      res.on('end', () => {
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          try {
-            resolve(JSON.parse(body));
-          } catch (_) {
-            resolve({ id: body });
-          }
-        } else {
-          reject(new Error(`Resend error (${res.statusCode}): ${body}`));
-        }
-      });
-    });
-
-    req.on('error', err => reject(err));
-    req.write(postData);
-    req.end();
-  });
-}
+const MAX_BODY_BYTES = 16 * 1024; // 16 KB cap
 
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin || '';
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
 
   if (req.method === 'OPTIONS') {
+    if (origin && !isAllowedOrigin(origin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: 'Origin not allowed.' }));
+      return;
+    }
     res.writeHead(200);
     res.end();
     return;
   }
 
   if (req.method === 'POST') {
-    let body = '';
+    let rawBody = '';
+    let bodyTooLarge = false;
+
     req.on('data', chunk => {
-      body += chunk;
+      rawBody += chunk;
+      if (Buffer.byteLength(rawBody) > MAX_BODY_BYTES) {
+        bodyTooLarge = true;
+      }
     });
+
     req.on('end', async () => {
+      if (bodyTooLarge) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Request payload too large.' }));
+        return;
+      }
+
       try {
-        const { to, subject, html } = JSON.parse(body || '{}');
-        if (!to || !subject || !html) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing to, subject, or html' }));
-          return;
-        }
-
-        // Try Resend primary first (authenticated via verified domain piggytrunk.site)
-        try {
-          const resendResult = await sendViaResend(to, subject, html);
-          console.log(`[Piggy Trunk Bridge] Email sent via Resend to ${to} (ID: ${resendResult.id})`);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, provider: 'resend', id: resendResult.id }));
-          return;
-        } catch (resendErr) {
-          console.warn('[Piggy Trunk Bridge] Resend failed, falling back to Gmail SMTP:', resendErr.message);
-        }
-
-        // Fallback to Gmail SMTP via nodemailer
-        const info = await transporter.sendMail({
-          from: 'Piggy Trunk Support <piggytrunk@gmail.com>',
-          to,
-          subject,
-          html,
-        });
-
-        console.log(`[Piggy Trunk Bridge] Email sent via Gmail SMTP to ${to} (${info.messageId})`);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, provider: 'gmail_smtp', messageId: info.messageId }));
+        const parsedBody = rawBody ? JSON.parse(rawBody) : {};
+        const result = await dispatchTemplatedEmail({ req, body: parsedBody });
+        res.writeHead(result.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.json));
       } catch (err) {
         console.error('[Piggy Trunk Bridge Error]', err);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: err.message }));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Invalid JSON request body.' }));
       }
     });
   } else {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Piggy Trunk Dual-Engine Email Bridge (Resend + Gmail SMTP) is running.');
+    res.end('Piggy Trunk Authenticated Email Bridge is running.');
   }
 });
 
-const PORT = 3001;
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Piggy Trunk Email Bridge running on http://localhost:${PORT}`);
+const PORT = Number(process.env.EMAIL_BRIDGE_PORT || 3001);
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`Piggy Trunk Authenticated Email Bridge listening on http://127.0.0.1:${PORT}`);
 });

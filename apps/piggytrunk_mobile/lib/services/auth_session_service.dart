@@ -82,11 +82,7 @@ class AuthSessionService {
 
       // 2. Try Silent Google Sign-In if previous login was Google or no active Supabase session
       try {
-        final GoogleSignIn googleSignIn = GoogleSignIn(
-          clientId: kIsWeb ? GoogleAuthService.webClientId : GoogleAuthService.androidClientId,
-          serverClientId: GoogleAuthService.webClientId,
-          scopes: ['email', 'profile'],
-        );
+        final GoogleSignIn googleSignIn = GoogleAuthService.createGoogleSignIn();
 
         final GoogleSignInAccount? googleUser = await googleSignIn.signInSilently();
         if (googleUser != null) {
@@ -251,10 +247,7 @@ class AuthSessionService {
     try {
       await _storage.deleteAll();
       await _supabase.auth.signOut();
-      final GoogleSignIn googleSignIn = GoogleSignIn(
-        clientId: kIsWeb ? GoogleAuthService.webClientId : GoogleAuthService.androidClientId,
-        serverClientId: GoogleAuthService.webClientId,
-      );
+      final GoogleSignIn googleSignIn = GoogleAuthService.createGoogleSignIn();
       await googleSignIn.signOut();
     } catch (e) {
       debugPrint('AuthSessionService clearSession notice: $e');
