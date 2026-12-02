@@ -43,9 +43,9 @@ class _AdminMobilePendingHogRaisersScreenState
     try {
       final res = await Supabase.instance.client
           .from('hog_raisers')
-          .select('hog_raiser_id, name, address, phone, account_status, app_users(name, email, status)')
+          .select('hog_raiser_id, user_id, name, email, address, phone, account_status, app_users(user_id, name, email, status)')
           .order('hog_raiser_id', ascending: false)
-          .limit(20);
+          .limit(50);
 
       if (res.isNotEmpty && mounted) {
         List<Map<String, dynamic>> parsed = [];
@@ -63,8 +63,9 @@ class _AdminMobilePendingHogRaisersScreenState
 
             parsed.add({
               'id': r['hog_raiser_id']?.toString() ?? '',
+              'user_id': (r['user_id'] ?? user['user_id'])?.toString() ?? '',
               'name': rName,
-              'email': (user['email'] ?? r['email'] ?? '').toString(),
+              'email': (user['email'] ?? r['email'] ?? '').toString().trim(),
               'location': rAddress.toUpperCase(),
               'contact': rPhone,
               'appliedDate': DateTime.now().toLocal().toString().split(' ')[0],
@@ -85,7 +86,10 @@ class _AdminMobilePendingHogRaisersScreenState
   }
 
   Future<void> _handleApprove(Map<String, dynamic> raiser) async {
-    final String raiserId = raiser['id'] as String;
+    final String raiserId = (raiser['id'] ?? '').toString();
+    final String userId = (raiser['user_id'] ?? '').toString();
+    final String email = (raiser['email'] ?? '').toString().trim();
+    final String name = (raiser['name'] ?? 'Hog Raiser').toString();
     final messenger = ScaffoldMessenger.of(context);
 
     try {
@@ -94,6 +98,36 @@ class _AdminMobilePendingHogRaisersScreenState
             .from('hog_raisers')
             .update({'account_status': 'active', 'status': 'Active'})
             .eq('hog_raiser_id', raiserId);
+      }
+      if (userId.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'active'})
+            .eq('user_id', userId);
+      } else if (email.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'active'})
+            .ilike('email', email);
+      }
+      if (email.isNotEmpty) {
+        try {
+          await Supabase.instance.client
+              .from('admin_notifications')
+              .update({
+                'is_read': true,
+                'title': 'Account Approved for Hog Raiser',
+                'message': 'User $name ($email) was approved as Hog Raiser.',
+              })
+              .eq('metadata->>email', email)
+              .inFilter('type', ['user_registration', 'approval_email']);
+        } catch (_) {}
+
+        await EmailService().sendAccountApprovalEmail(
+          recipientEmail: email,
+          recipientName: name,
+          role: 'hog_raiser',
+        );
       }
     } catch (e) {
       debugPrint('Raiser approval fallback: $e');
@@ -128,8 +162,9 @@ class _AdminMobilePendingHogRaisersScreenState
   }
 
   Future<void> _handleReject(Map<String, dynamic> raiser) async {
-    final String raiserId = raiser['id'] as String;
-    final String email = (raiser['email'] ?? '').toString();
+    final String raiserId = (raiser['id'] ?? '').toString();
+    final String userId = (raiser['user_id'] ?? '').toString();
+    final String email = (raiser['email'] ?? '').toString().trim();
     final String name = (raiser['name'] ?? 'Hog Raiser').toString();
     final messenger = ScaffoldMessenger.of(context);
 
@@ -140,13 +175,31 @@ class _AdminMobilePendingHogRaisersScreenState
             .update({'account_status': 'rejected', 'status': 'rejected'})
             .eq('hog_raiser_id', raiserId);
       }
-      if (email.isNotEmpty) {
+      if (userId.isNotEmpty) {
         await Supabase.instance.client
             .from('app_users')
             .update({'status': 'rejected'})
-            .eq('email', email);
+            .eq('user_id', userId);
+      } else if (email.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'rejected'})
+            .ilike('email', email);
+      }
+      if (email.isNotEmpty) {
+        try {
+          await Supabase.instance.client
+              .from('admin_notifications')
+              .update({
+                'is_read': true,
+                'title': 'Registration Rejected',
+                'message': 'Registration for "$name" ($email) was rejected.',
+              })
+              .eq('metadata->>email', email)
+              .eq('type', 'user_registration');
+        } catch (_) {}
 
-        EmailService().sendAccountRejectionEmail(
+        await EmailService().sendAccountRejectionEmail(
           recipientEmail: email,
           recipientName: name,
           role: 'Hog Raiser',

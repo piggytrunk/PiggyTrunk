@@ -117,30 +117,88 @@ class GoogleAuthService {
         };
       }
 
+      final String email = googleUser.email.trim().toLowerCase();
+      final String fullName = googleUser.displayName ?? email.split('@').first;
+
+      // Check existing registration BEFORE calling signInWithIdToken so that
+      // tapping "Sign in with Google" with an unregistered account does NOT
+      // trigger handle_new_user() to create an accidental Pending account.
+      Map<String, dynamic>? preExistingUser;
+      try {
+        preExistingUser = await _supabase
+            .from('app_users')
+            .select('user_id, status, role, name, supabase_user_id')
+            .ilike('email', email)
+            .maybeSingle();
+      } catch (_) {}
+
+      if (!isSignUpMode && preExistingUser == null) {
+        return {
+          'success': true,
+          'is_new_user': true,
+          'email': email,
+          'name': fullName,
+        };
+      }
+
+      if (isSignUpMode && preExistingUser != null) {
+        final existingStatus = (preExistingUser['status'] ?? '').toString().toLowerCase();
+        if (existingStatus == 'active' || existingStatus == 'approved') {
+          return {
+            'success': false,
+            'message': 'An account with this Google email already exists. Please sign in instead.',
+          };
+        }
+      }
+
       final GoogleSignInAuthentication googleAuth = await googleUser.authentication;
       final idToken = googleAuth.idToken;
       final accessToken = googleAuth.accessToken;
 
-      if (idToken != null) {
-        try {
-          await _supabase.auth.signInWithIdToken(
-            provider: OAuthProvider.google,
-            idToken: idToken,
-            accessToken: accessToken,
-          );
-        } catch (tokenErr) {
-          debugPrint('Supabase signInWithIdToken notice: $tokenErr');
-        }
+      if (idToken == null || idToken.isEmpty) {
+        return {
+          'success': false,
+          'message':
+              'Google Sign-In did not return an ID token. Please verify the Android SHA-1 fingerprint and Web Client ID in Google Cloud Console.',
+        };
       }
 
-      final String email = googleUser.email;
-      final String fullName = googleUser.displayName ?? email.split('@').first;
+      try {
+        await _supabase.auth.signInWithIdToken(
+          provider: OAuthProvider.google,
+          idToken: idToken,
+          accessToken: accessToken,
+        );
+      } catch (tokenErr) {
+        debugPrint('Supabase signInWithIdToken error: $tokenErr');
+        final errStr = tokenErr.toString();
+        if (errStr.toLowerCase().contains('nonce')) {
+          return {
+            'success': false,
+            'message':
+                'Supabase rejected the Google ID token (nonce check). Enable "Skip nonce checks" under Supabase Auth -> Providers -> Google.',
+          };
+        }
+        return {
+          'success': false,
+          'message':
+              'Unable to authenticate with Supabase using Google ($errStr). Please verify your Google Provider Client ID in Supabase.',
+        };
+      }
+
+      if (_supabase.auth.currentSession == null || _supabase.auth.currentUser == null) {
+        return {
+          'success': false,
+          'message': 'Google authentication succeeded, but no Supabase session was created.',
+        };
+      }
 
       return await _processGoogleUser(
         email: email,
         targetRole: targetRole,
         fullName: fullName,
         isSignUpMode: isSignUpMode,
+        wasPreExisting: preExistingUser != null,
       );
     } catch (e) {
       return {
@@ -188,32 +246,33 @@ class GoogleAuthService {
     String? targetRole,
     String? fullName,
     bool isSignUpMode = false,
+    bool wasPreExisting = false,
   }) async {
     try {
+      final cleanEmail = email.trim().toLowerCase();
       final nameToUse = (fullName != null && fullName.isNotEmpty)
           ? fullName
-          : email.split('@').first;
+          : cleanEmail.split('@').first;
 
       final String? authId = _supabase.auth.currentUser?.id;
       final String validGoogleUuid = (authId != null && authId.contains('-'))
           ? authId
-          : _toUuid(email);
+          : _toUuid(cleanEmail);
 
       Map<String, dynamic>? existingUser;
       try {
         existingUser = await _supabase
             .from('app_users')
             .select('user_id, status, role, name')
-            .or('email.eq.$email,supabase_user_id.eq.$validGoogleUuid')
+            .or('email.ilike.$cleanEmail,supabase_user_id.eq.$validGoogleUuid')
             .maybeSingle();
       } catch (_) {}
 
       // If user does not exist in database yet
       if (existingUser == null) {
         if (isSignUpMode && targetRole != null && targetRole.isNotEmpty) {
-          // Pre-selected role (from Sign Up screen)
           return await completeGoogleRegistration(
-            email: email,
+            email: cleanEmail,
             selectedRole: targetRole,
             fullName: nameToUse,
           );
@@ -223,7 +282,7 @@ class GoogleAuthService {
         return {
           'success': true,
           'is_new_user': true,
-          'email': email,
+          'email': cleanEmail,
           'name': nameToUse,
         };
       }
@@ -233,18 +292,25 @@ class GoogleAuthService {
       final String currentStatus = (existingUser['status'] ?? 'Pending').toString();
       final existingUserId = existingUser['user_id'];
 
-      // If user signed up via Google with an explicitly selected role (e.g. Cashier)
-      // but was defaulted to 'hog_raiser' by the trigger while still Pending, heal role
-      if (isSignUpMode &&
-          targetRole != null &&
-          targetRole.isNotEmpty &&
-          currentStatus == 'Pending' &&
-          currentRole != targetRole) {
-        return await completeGoogleRegistration(
-          email: email,
-          selectedRole: targetRole,
-          fullName: nameToUse,
-        );
+      // On Sign Up mode: ALWAYS finalize role, role-table row, admin notification,
+      // and registration email for newly-triggered or still-Pending accounts
+      // (including hog_raiser, which the DB trigger defaults to during signInWithIdToken).
+      if (isSignUpMode && targetRole != null && targetRole.isNotEmpty) {
+        final statusLower = currentStatus.toLowerCase();
+        if (!wasPreExisting || statusLower == 'pending') {
+          return await completeGoogleRegistration(
+            email: cleanEmail,
+            selectedRole: targetRole,
+            fullName: nameToUse,
+            cleanStaleRaiserRow: !wasPreExisting &&
+                targetRole != 'hog_raiser' &&
+                targetRole != 'raiser',
+          );
+        }
+        return {
+          'success': false,
+          'message': 'An account with this Google email already exists. Please sign in instead.',
+        };
       }
 
       // Link supabase_user_id if not linked yet
@@ -256,7 +322,7 @@ class GoogleAuthService {
       } catch (_) {}
 
       // Always ensure Google Display Name is synced
-      if (nameToUse.isNotEmpty && nameToUse != email.split('@').first) {
+      if (nameToUse.isNotEmpty && nameToUse != cleanEmail.split('@').first) {
         try {
           await _supabase
               .from('app_users')
@@ -268,7 +334,7 @@ class GoogleAuthService {
       return {
         'success': true,
         'is_new_user': false,
-        'email': email,
+        'email': cleanEmail,
         'name': existingUser['name'] ?? nameToUse,
         'role': currentRole,
         'status': currentStatus,
@@ -286,22 +352,25 @@ class GoogleAuthService {
     required String email,
     required String selectedRole,
     String? fullName,
+    bool cleanStaleRaiserRow = false,
   }) async {
     try {
+      final cleanEmail = email.trim().toLowerCase();
       final nameToUse = (fullName != null && fullName.isNotEmpty)
           ? fullName
-          : email.split('@').first;
+          : cleanEmail.split('@').first;
 
       final String? authId = _supabase.auth.currentUser?.id;
       final String validGoogleUuid = (authId != null && authId.contains('-'))
           ? authId
-          : _toUuid(email);
+          : _toUuid(cleanEmail);
 
       dynamic newUserId;
+      Object? lastDbError;
       try {
         final insertedUser = await _supabase.from('app_users').upsert({
           'supabase_user_id': validGoogleUuid,
-          'email': email,
+          'email': cleanEmail,
           'name': nameToUse,
           'role': selectedRole,
           'status': 'Pending',
@@ -309,130 +378,152 @@ class GoogleAuthService {
 
         newUserId = insertedUser['user_id'];
       } catch (insertErr) {
+        lastDbError = insertErr;
         debugPrint('app_users upsert notice: $insertErr');
         try {
           final fetchedUser = await _supabase
               .from('app_users')
               .select('user_id')
-              .eq('email', email)
+              .ilike('email', cleanEmail)
               .maybeSingle();
           if (fetchedUser != null) {
             newUserId = fetchedUser['user_id'];
+            try {
+              await _supabase.from('app_users').update({
+                'supabase_user_id': validGoogleUuid,
+                'name': nameToUse,
+                'role': selectedRole,
+                'status': 'Pending',
+              }).eq('user_id', newUserId);
+            } catch (_) {}
           }
         } catch (_) {}
       }
 
-      if (newUserId != null) {
-        if (selectedRole == 'hog_raiser' || selectedRole == 'raiser') {
-          try {
-            await _supabase.from('hog_raisers').upsert({
-              'user_id': newUserId,
-              'name': nameToUse,
-              'phone': 'N/A',
-              'address': 'N/A',
-              'status': 'Inactive',
-              'account_status': 'Pending',
-              'pig_type': 'N/A',
-              'lifecycle_stage': 'N/A',
-            }, onConflict: 'user_id');
-          } catch (raiserErr) {
-            debugPrint('Hog raiser auto-create notice: $raiserErr');
-          }
-        } else if (selectedRole == 'partner' || selectedRole == 'investor') {
-          try {
-            await _supabase.from('partner_investors').upsert({
-              'user_id': newUserId,
-            }, onConflict: 'user_id');
-          } catch (partnerErr) {
-            debugPrint('Partner investor auto-create notice: $partnerErr');
-          }
-        } else if (selectedRole == 'cashier') {
+      if (newUserId == null) {
+        return {
+          'success': false,
+          'message':
+              'Could not save your registration for admin verification (${lastDbError ?? 'database permission error'}). Please try again.',
+        };
+      }
+
+      if (cleanStaleRaiserRow) {
+        try {
+          await _supabase.from('hog_raisers').delete().eq('user_id', newUserId);
+        } catch (_) {}
+      }
+
+      if (selectedRole == 'hog_raiser' || selectedRole == 'raiser') {
+        try {
+          await _supabase.from('hog_raisers').upsert({
+            'user_id': newUserId,
+            'name': nameToUse,
+            'email': cleanEmail,
+            'phone': 'N/A',
+            'address': 'N/A',
+            'status': 'Inactive',
+            'account_status': 'Pending',
+            'pig_type': 'N/A',
+            'lifecycle_stage': 'N/A',
+          }, onConflict: 'user_id');
+        } catch (raiserErr) {
+          debugPrint('Hog raiser auto-create notice: $raiserErr');
+        }
+      } else if (selectedRole == 'partner' || selectedRole == 'investor') {
+        try {
+          await _supabase.from('partner_investors').upsert({
+            'user_id': newUserId,
+          }, onConflict: 'user_id');
+        } catch (partnerErr) {
+          debugPrint('Partner investor auto-create notice: $partnerErr');
+        }
+      } else if (selectedRole == 'cashier') {
+        try {
+          await _supabase.from('cashiers').upsert({
+            'user_id': newUserId,
+            'status': 'Pending',
+            'date_hired': DateTime.now().toIso8601String().split('T').first,
+          }, onConflict: 'user_id');
+        } catch (cashierErr) {
           try {
             await _supabase.from('cashiers').upsert({
               'user_id': newUserId,
-              'status': 'Pending',
               'date_hired': DateTime.now().toIso8601String().split('T').first,
             }, onConflict: 'user_id');
-          } catch (cashierErr) {
-            try {
-              await _supabase.from('cashiers').upsert({
-                'user_id': newUserId,
-                'date_hired': DateTime.now().toIso8601String().split('T').first,
-              }, onConflict: 'user_id');
-            } catch (_) {}
-            debugPrint('Cashier auto-create notice: $cashierErr');
-          }
+          } catch (_) {}
+          debugPrint('Cashier auto-create notice: $cashierErr');
         }
+      }
 
-        // Also update auth.users metadata with chosen role so future sessions retain it
-        try {
-          await _supabase.auth.updateUser(
-            UserAttributes(data: {'role': selectedRole, 'full_name': nameToUse}),
-          );
-        } catch (_) {}
+      // Also update auth.users metadata with chosen role so future sessions retain it
+      try {
+        await _supabase.auth.updateUser(
+          UserAttributes(data: {'role': selectedRole, 'full_name': nameToUse}),
+        );
+      } catch (_) {}
 
-        // Send or Update Notification to Admin Web
-        try {
-          final String roleDisplay = selectedRole == 'hog_raiser' || selectedRole == 'raiser'
-              ? 'Hog Raiser'
-              : (selectedRole == 'partner' || selectedRole == 'investor' ? 'Partner Investor' : 'Cashier');
+      // Send or Update Notification to Admin Web
+      try {
+        final String roleDisplay = selectedRole == 'hog_raiser' || selectedRole == 'raiser'
+            ? 'Hog Raiser'
+            : (selectedRole == 'partner' || selectedRole == 'investor' ? 'Partner Investor' : 'Cashier');
 
-          // Check if trigger created a default registration notification (e.g. as Hog Raiser)
-          final existingNotifs = await _supabase
-              .from('admin_notifications')
-              .select('notification_id')
-              .eq('type', 'user_registration')
-              .or('metadata->>email.eq.$email,message.ilike.%$email%');
+        // Check if trigger created a default registration notification (e.g. as Hog Raiser)
+        final existingNotifs = await _supabase
+            .from('admin_notifications')
+            .select('notification_id')
+            .eq('type', 'user_registration')
+            .or('metadata->>email.ilike.$cleanEmail,message.ilike.%$cleanEmail%');
 
-          if (existingNotifs.isNotEmpty) {
-            final notifId = existingNotifs.first['notification_id'];
-            await _supabase.from('admin_notifications').update({
-              'title': 'New User Registration',
-              'message': '$nameToUse ($email) registered as $roleDisplay and is pending approval.',
-              'is_read': false,
-              'metadata': {
-                'user_id': newUserId,
-                'email': email,
-                'name': nameToUse,
-                'role': selectedRole,
-              },
-            }).eq('notification_id', notifId);
-          } else {
-            await _supabase.from('admin_notifications').insert({
-              'title': 'New User Registration',
-              'message': '$nameToUse ($email) registered as $roleDisplay and is pending approval.',
-              'type': 'user_registration',
-              'is_read': false,
-              'metadata': {
-                'user_id': newUserId,
-                'email': email,
-                'name': nameToUse,
-                'role': selectedRole,
-              },
-            });
-          }
-        } catch (notifErr) {
-          debugPrint('Admin notification insert/update notice: $notifErr');
+        if (existingNotifs.isNotEmpty) {
+          final notifId = existingNotifs.first['notification_id'];
+          await _supabase.from('admin_notifications').update({
+            'title': 'New User Registration',
+            'message': '$nameToUse ($cleanEmail) registered as $roleDisplay and is pending approval.',
+            'is_read': false,
+            'metadata': {
+              'user_id': newUserId,
+              'email': cleanEmail,
+              'name': nameToUse,
+              'role': selectedRole,
+            },
+          }).eq('notification_id', notifId);
+        } else {
+          await _supabase.from('admin_notifications').insert({
+            'title': 'New User Registration',
+            'message': '$nameToUse ($cleanEmail) registered as $roleDisplay and is pending approval.',
+            'type': 'user_registration',
+            'is_read': false,
+            'metadata': {
+              'user_id': newUserId,
+              'email': cleanEmail,
+              'name': nameToUse,
+              'role': selectedRole,
+            },
+          });
         }
+      } catch (notifErr) {
+        debugPrint('Admin notification insert/update notice: $notifErr');
+      }
 
-        // Trigger Registration Email via backend API before caller signs out
-        try {
-          await EmailService()
-              .sendRegistrationEmail(
-                recipientEmail: email,
-                recipientName: nameToUse,
-                role: selectedRole,
-              )
-              .timeout(const Duration(seconds: 6), onTimeout: () => false);
-        } catch (emailErr) {
-          debugPrint('Email send notice: $emailErr');
-        }
+      // Trigger Registration Email via backend API before caller signs out
+      try {
+        await EmailService()
+            .sendRegistrationEmail(
+              recipientEmail: cleanEmail,
+              recipientName: nameToUse,
+              role: selectedRole,
+            )
+            .timeout(const Duration(seconds: 15), onTimeout: () => false);
+      } catch (emailErr) {
+        debugPrint('Email send notice: $emailErr');
       }
 
       return {
         'success': true,
         'is_new_user': true,
-        'email': email,
+        'email': cleanEmail,
         'name': nameToUse,
         'role': selectedRole,
         'status': 'Pending',

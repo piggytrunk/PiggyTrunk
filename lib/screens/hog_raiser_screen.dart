@@ -222,6 +222,7 @@ class _HogRaiserScreenState extends State<HogRaiserScreen> {
               await _supabase.from('hog_raisers').insert({
                 'user_id': uid,
                 'name': au['name'] ?? au['email']?.toString().split('@').first ?? 'Hog Raiser',
+                'email': au['email'],
                 'phone': 'N/A',
                 'address': 'N/A',
                 'status': 'Inactive',
@@ -949,6 +950,18 @@ class _HogRaiserScreenState extends State<HogRaiserScreen> {
 
       if (email.isNotEmpty) {
         try {
+          await _supabase
+              .from('admin_notifications')
+              .update({
+                'is_read': true,
+                'title': 'Account Approved for Hog Raiser',
+                'message': 'User $name ($email) was approved as Hog Raiser.',
+              })
+              .eq('metadata->>email', email)
+              .inFilter('type', ['user_registration', 'approval_email']);
+        } catch (_) {}
+
+        try {
           await EmailService().sendAccountApprovalEmail(
             recipientEmail: email,
             recipientName: name,
@@ -1020,6 +1033,18 @@ class _HogRaiserScreenState extends State<HogRaiserScreen> {
             await Future.wait(updates);
 
             if (email.isNotEmpty) {
+              try {
+                await _supabase
+                    .from('admin_notifications')
+                    .update({
+                      'is_read': true,
+                      'title': 'Account Approved for Hog Raiser',
+                      'message': 'User $name ($email) was approved as Hog Raiser.',
+                    })
+                    .eq('metadata->>email', email)
+                    .inFilter('type', ['user_registration', 'approval_email']);
+              } catch (_) {}
+
               try {
                 await EmailService().sendAccountApprovalEmail(
                   recipientEmail: email,

@@ -405,7 +405,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
     try {
       // 1. Register with Supabase Auth with complete user metadata
       final response = await Supabase.instance.client.auth.signUp(
-        email: email,
+        email: cleanEmail,
         password: password,
         data: {
           'full_name': fullName,
@@ -426,13 +426,15 @@ class _SignUpScreenState extends State<SignUpScreen> {
         throw Exception('Failed to create account.');
       }
 
-      // 2. Defensive Client-side Upsert to app_users (if session/trigger allows)
+      // 2. Sync to app_users, role table, and admin_notifications
+      dynamic userId;
+      Object? dbSyncError;
       try {
         final insertedUser = await Supabase.instance.client
             .from('app_users')
             .upsert({
               'supabase_user_id': user.id,
-              'email': email,
+              'email': cleanEmail,
               'name': fullName,
               'role': _selectedRole,
               'status': 'Pending',
@@ -440,82 +442,129 @@ class _SignUpScreenState extends State<SignUpScreen> {
             .select('user_id')
             .maybeSingle();
 
-        final userId = insertedUser?['user_id'];
+        userId = insertedUser?['user_id'];
+      } catch (dbErr) {
+        dbSyncError = dbErr;
+        debugPrint('Client fallback db sync notice: $dbErr');
+      }
 
-        // 3. Insert into role table if userId is available
-        if (userId != null) {
-          if (_selectedRole == 'hog_raiser' || _selectedRole == 'raiser') {
-            await Supabase.instance.client.from('hog_raisers').upsert({
+      // If client upsert failed (e.g., Confirm Email enabled -> anon session),
+      // check whether the Supabase auth.users trigger (handle_new_user) created the row.
+      if (userId == null) {
+        try {
+          final triggerRow = await Supabase.instance.client
+              .from('app_users')
+              .select('user_id')
+              .or('supabase_user_id.eq.${user.id},email.ilike.$cleanEmail')
+              .maybeSingle();
+          userId = triggerRow?['user_id'];
+        } catch (_) {}
+      }
+
+      if (userId == null) {
+        throw Exception(
+          'Account auth was created, but registration could not be saved for admin verification '
+          '(${dbSyncError ?? 'missing database trigger or email confirmation active'}).',
+        );
+      }
+
+      // 3. Ensure role-specific table row exists
+      try {
+        if (_selectedRole == 'hog_raiser' || _selectedRole == 'raiser') {
+          await Supabase.instance.client.from('hog_raisers').upsert({
+            'user_id': userId,
+            'name': fullName,
+            'email': cleanEmail,
+            'phone': 'N/A',
+            'address': 'N/A',
+            'status': 'Inactive',
+            'account_status': 'Pending',
+            'pig_type': 'N/A',
+            'lifecycle_stage': 'N/A',
+          }, onConflict: 'user_id');
+        } else if (_selectedRole == 'partner' ||
+            _selectedRole == 'investor') {
+          await Supabase.instance.client.from('partner_investors').upsert({
+            'user_id': userId,
+          }, onConflict: 'user_id');
+        } else if (_selectedRole == 'cashier') {
+          try {
+            await Supabase.instance.client.from('cashiers').upsert({
               'user_id': userId,
-              'name': fullName,
-              'email': email,
-              'phone': 'N/A',
-              'address': 'N/A',
-              'status': 'Inactive',
-              'account_status': 'Pending',
-              'pig_type': 'N/A',
-              'lifecycle_stage': 'N/A',
+              'status': 'Pending',
+              'date_hired': DateTime.now().toIso8601String().split('T').first,
             }, onConflict: 'user_id');
-          } else if (_selectedRole == 'partner' ||
-              _selectedRole == 'investor') {
-            await Supabase.instance.client.from('partner_investors').upsert({
-              'user_id': userId,
-            }, onConflict: 'user_id');
-          } else if (_selectedRole == 'cashier') {
+          } catch (_) {
             try {
               await Supabase.instance.client.from('cashiers').upsert({
                 'user_id': userId,
-                'status': 'Pending',
                 'date_hired': DateTime.now().toIso8601String().split('T').first,
               }, onConflict: 'user_id');
-            } catch (_) {
-              try {
-                await Supabase.instance.client.from('cashiers').upsert({
-                  'user_id': userId,
-                  'date_hired': DateTime.now().toIso8601String().split('T').first,
-                }, onConflict: 'user_id');
-              } catch (_) {}
-            }
+            } catch (_) {}
           }
         }
+      } catch (roleErr) {
+        debugPrint('Role table sync notice: $roleErr');
+      }
 
-        // 4. Send Notification to Admin Web
-        try {
-          final String roleDisplay =
-              _selectedRole == 'hog_raiser' || _selectedRole == 'raiser'
-              ? 'Hog Raiser'
-              : (_selectedRole == 'partner' || _selectedRole == 'investor'
-                    ? 'Partner Investor'
-                    : 'Cashier');
+      // 4. Send or Update Notification to Admin Web (avoid duplicates if trigger already inserted one)
+      try {
+        final String roleDisplay =
+            _selectedRole == 'hog_raiser' || _selectedRole == 'raiser'
+            ? 'Hog Raiser'
+            : (_selectedRole == 'partner' || _selectedRole == 'investor'
+                  ? 'Partner Investor'
+                  : 'Cashier');
+        final existingNotifs = await Supabase.instance.client
+            .from('admin_notifications')
+            .select('notification_id')
+            .eq('type', 'user_registration')
+            .or('metadata->>email.ilike.$cleanEmail,message.ilike.%$cleanEmail%');
+
+        if (existingNotifs.isNotEmpty) {
+          await Supabase.instance.client
+              .from('admin_notifications')
+              .update({
+                'title': 'New User Registration',
+                'message':
+                    '$fullName ($cleanEmail) registered as $roleDisplay and is pending approval.',
+                'is_read': false,
+                'metadata': {
+                  'user_id': userId,
+                  'email': cleanEmail,
+                  'name': fullName,
+                  'role': _selectedRole,
+                },
+              })
+              .eq('notification_id', existingNotifs.first['notification_id']);
+        } else {
           await Supabase.instance.client.from('admin_notifications').insert({
             'title': 'New User Registration',
             'message':
-                '$fullName ($email) registered as $roleDisplay and is pending approval.',
+                '$fullName ($cleanEmail) registered as $roleDisplay and is pending approval.',
             'type': 'user_registration',
             'is_read': false,
             'metadata': {
               'user_id': userId,
-              'email': email,
+              'email': cleanEmail,
               'name': fullName,
               'role': _selectedRole,
             },
           });
-        } catch (notifErr) {
-          debugPrint('Admin notification insert notice: $notifErr');
         }
-      } catch (dbErr) {
-        debugPrint('Client fallback db sync notice: $dbErr');
+      } catch (notifErr) {
+        debugPrint('Admin notification insert notice: $notifErr');
       }
 
       // 5. Send Registration Confirmation Email via backend API before signing out
       try {
         await EmailService()
             .sendRegistrationEmail(
-              recipientEmail: email,
+              recipientEmail: cleanEmail,
               recipientName: fullName,
               role: _selectedRole,
             )
-            .timeout(const Duration(seconds: 6), onTimeout: () => false);
+            .timeout(const Duration(seconds: 15), onTimeout: () => false);
       } catch (_) {}
 
       // Sign out auth session

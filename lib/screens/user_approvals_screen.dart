@@ -492,7 +492,7 @@ class _UserApprovalsScreenState extends State<UserApprovalsScreen> {
             try {
               if (userEmail.isNotEmpty) {
                 debugPrint("[UserApprovals] Sending rejection email to $userEmail ($userRole)...");
-                EmailService().sendAccountRejectionEmail(
+                await EmailService().sendAccountRejectionEmail(
                   recipientEmail: userEmail,
                   recipientName: name,
                   role: userRole,

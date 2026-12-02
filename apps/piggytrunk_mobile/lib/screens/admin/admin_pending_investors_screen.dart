@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:piggytrunk/services/email_service.dart';
 
 class AdminMobilePendingInvestorsScreen extends StatefulWidget {
   final VoidCallback? onBackToDashboard;
@@ -43,9 +44,9 @@ class _AdminMobilePendingInvestorsScreenState
     try {
       final res = await Supabase.instance.client
           .from('partner_investors')
-          .select('partner_investor_id, address, contact_number, registration_date, app_users(name, email, status)')
+          .select('partner_investor_id, user_id, address, contact_number, registration_date, app_users(user_id, name, email, status)')
           .order('registration_date', ascending: false)
-          .limit(20);
+          .limit(50);
 
       if (res.isNotEmpty && mounted) {
         List<Map<String, dynamic>> parsed = [];
@@ -63,6 +64,8 @@ class _AdminMobilePendingInvestorsScreenState
 
             parsed.add({
               'id': i['partner_investor_id']?.toString() ?? '',
+              'user_id': (i['user_id'] ?? user['user_id'])?.toString() ?? '',
+              'email': (user['email'] ?? '').toString().trim(),
               'name': name,
               'location': address,
               'contact': contact,
@@ -84,14 +87,42 @@ class _AdminMobilePendingInvestorsScreenState
   }
 
   Future<void> _handleAccept(Map<String, dynamic> investor) async {
-    final String invId = investor['id'] as String;
+    final String invId = (investor['id'] ?? '').toString();
+    final String userId = (investor['user_id'] ?? '').toString();
+    final String email = (investor['email'] ?? '').toString().trim();
+    final String name = (investor['name'] ?? 'Partner Investor').toString();
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      if (invId.isNotEmpty) {
+      if (userId.isNotEmpty) {
         await Supabase.instance.client
-            .from('partner_investors')
-            .update({'status': 'active'}).eq('partner_investor_id', invId);
+            .from('app_users')
+            .update({'status': 'active'})
+            .eq('user_id', userId);
+      } else if (email.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'active'})
+            .ilike('email', email);
+      }
+      if (email.isNotEmpty) {
+        try {
+          await Supabase.instance.client
+              .from('admin_notifications')
+              .update({
+                'is_read': true,
+                'title': 'Account Approved for Partner Investor',
+                'message': 'User $name ($email) was approved as Partner Investor.',
+              })
+              .eq('metadata->>email', email)
+              .inFilter('type', ['user_registration', 'approval_email']);
+        } catch (_) {}
+
+        await EmailService().sendAccountApprovalEmail(
+          recipientEmail: email,
+          recipientName: name,
+          role: 'partner',
+        );
       }
     } catch (e) {
       debugPrint('Investor accept fallback: $e');
@@ -126,8 +157,46 @@ class _AdminMobilePendingInvestorsScreenState
   }
 
   Future<void> _handleDecline(Map<String, dynamic> investor) async {
-    final String invId = investor['id'] as String;
+    final String invId = (investor['id'] ?? '').toString();
+    final String userId = (investor['user_id'] ?? '').toString();
+    final String email = (investor['email'] ?? '').toString().trim();
+    final String name = (investor['name'] ?? 'Partner Investor').toString();
     final messenger = ScaffoldMessenger.of(context);
+
+    try {
+      if (userId.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'rejected'})
+            .eq('user_id', userId);
+      } else if (email.isNotEmpty) {
+        await Supabase.instance.client
+            .from('app_users')
+            .update({'status': 'rejected'})
+            .ilike('email', email);
+      }
+      if (email.isNotEmpty) {
+        try {
+          await Supabase.instance.client
+              .from('admin_notifications')
+              .update({
+                'is_read': true,
+                'title': 'Registration Rejected',
+                'message': 'Registration for "$name" ($email) was rejected.',
+              })
+              .eq('metadata->>email', email)
+              .eq('type', 'user_registration');
+        } catch (_) {}
+
+        await EmailService().sendAccountRejectionEmail(
+          recipientEmail: email,
+          recipientName: name,
+          role: 'partner',
+        );
+      }
+    } catch (e) {
+      debugPrint('Investor decline fallback: $e');
+    }
 
     if (mounted) {
       setState(() {
